@@ -412,7 +412,8 @@ impl AtermTest {
     }
 
     /// Probe the URL detection logic at (row, col). Returns the matched URI
-    /// if any. `ctrl=true` runs the URL regex; `false` checks OSC 8 only.
+    /// (OSC 8 or plain text) if any. With `ctrl=false` nothing is reported:
+    /// links only surface while the open-url modifier is held.
     pub fn hover_url(&mut self, row: usize, col: usize, ctrl: bool) -> Option<String> {
         let data = self.request(json!({
             "cmd": "hover_url",
@@ -430,6 +431,30 @@ impl AtermTest {
             "col": col,
             "ctrl": ctrl,
         }))
+    }
+
+    /// Move the pointer to the center of cell (row, col) through aterm's real
+    /// `CursorMoved` handler (mouse reporting, hover refresh and all).
+    pub fn pointer_move(&mut self, row: usize, col: usize) {
+        self.request(json!({ "cmd": "pointer_move", "row": row, "col": col }));
+    }
+
+    /// The pointer left the window (`CursorLeft`).
+    pub fn pointer_leave(&mut self) {
+        self.request(json!({ "cmd": "pointer_leave" }));
+    }
+
+    /// Report a modifier change, as `ModifiersChanged` would. `link` is the
+    /// open-url modifier (Cmd on macOS, Ctrl elsewhere).
+    pub fn set_modifiers(&mut self, link: bool, shift: bool) {
+        self.request(json!({ "cmd": "set_modifiers", "link": link, "shift": shift }));
+    }
+
+    /// The URI of the link aterm is currently previewing (the live hover
+    /// state, not a fresh lookup), or None.
+    pub fn hover_state(&mut self) -> Option<String> {
+        let data = self.request(json!({ "cmd": "hover_state" }));
+        data.get("uri").and_then(Value::as_str).map(str::to_string)
     }
 
     /// Select the word at (row, col), as a double-click would, and return the

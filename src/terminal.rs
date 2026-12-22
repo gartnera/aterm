@@ -191,6 +191,34 @@ fn default_lang(lookup: impl Fn(&str) -> Option<String>) -> Option<&'static str>
     })
 }
 
+/// Variables that tell programs which terminal they're in and what it can
+/// do, seeded into every tab's environment.
+///
+/// `TERM_PROGRAM`/`TERM_PROGRAM_VERSION` name aterm. They're always
+/// overwritten: when aterm is started from another terminal it inherits that
+/// terminal's values, which would describe the wrong program.
+///
+/// `FORCE_HYPERLINK=1` tells programs that OSC 8 hyperlinks work here. There
+/// is no query a program can send to ask, so tools guess from an allowlist of
+/// `TERM_PROGRAM`/`TERM` values (the `supports-hyperlinks` npm package, which
+/// Claude Code and much of the Node ecosystem use) that aterm isn't on, and
+/// would otherwise print bare text where a link was meant. It's the override
+/// that package documents. A value already in aterm's environment is kept, so
+/// launching aterm with `FORCE_HYPERLINK=0` opts back out.
+fn terminal_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        ("TERM_PROGRAM", "aterm".to_string()),
+        (
+            "TERM_PROGRAM_VERSION",
+            env!("CARGO_PKG_VERSION").to_string(),
+        ),
+    ];
+    if lookup("FORCE_HYPERLINK").is_none() {
+        env.push(("FORCE_HYPERLINK", "1".to_string()));
+    }
+    env
+}
+
 /// Render a path with `$HOME` collapsed to `~`, falling back to the
 /// lossy display form when the path isn't UTF-8.
 fn abbreviate_home(path: &std::path::Path) -> String {
@@ -670,6 +698,9 @@ impl TerminalSession {
         // so a user's real locale is never clobbered.
         if let Some(lang) = default_lang(|k| std::env::var(k).ok()) {
             pty_options.env.insert("LANG".into(), lang.into());
+        }
+        for (key, value) in terminal_env(|k| std::env::var(k).ok()) {
+            pty_options.env.insert(key.into(), value);
         }
         // Caller-supplied working directory wins (used to inherit the cwd
         // of the active tab on Cmd+T). Fall back to $HOME when aterm's
@@ -1317,6 +1348,23 @@ mod tests {
         );
         // An empty value counts as unset (env vars are often exported empty).
         assert!(default_lang(|_| Some(String::new())).is_some());
+    }
+
+    #[test]
+    fn terminal_env_names_aterm_and_advertises_hyperlinks() {
+        let env = terminal_env(|_| None);
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("TERM_PROGRAM"), Some("aterm"));
+        assert_eq!(get("TERM_PROGRAM_VERSION"), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(get("FORCE_HYPERLINK"), Some("1"));
+
+        // An inherited TERM_PROGRAM (aterm launched from iTerm) is replaced.
+        let env = terminal_env(|k| (k == "TERM_PROGRAM").then(|| "iTerm.app".into()));
+        assert!(env.contains(&("TERM_PROGRAM", "aterm".to_string())));
+
+        // A user's own FORCE_HYPERLINK (e.g. 0 to opt out) is left alone.
+        let env = terminal_env(|k| (k == "FORCE_HYPERLINK").then(|| "0".into()));
+        assert!(env.iter().all(|(k, _)| *k != "FORCE_HYPERLINK"));
     }
 
     #[test]

@@ -51,7 +51,7 @@ fn create_close_and_select_tabs() {
     t.create_tab();
     let tabs = t.tabs();
     assert_eq!(tabs.len(), 2);
-    assert_eq!(tabs[1].active, true, "new tab should be active");
+    assert!(tabs[1].active, "new tab should be active");
 
     t.create_tab();
     assert_eq!(t.tabs().len(), 3);
@@ -225,8 +225,7 @@ fn osc8_link_highlights_wrapped_rows() {
     require_display!();
     let mut t = AtermTest::spawn();
 
-    // An OSC 8 hyperlink whose display text is long enough to wrap. The URI is
-    // hidden behind the text, so it surfaces on hover without the modifier.
+    // An OSC 8 hyperlink whose display text is long enough to wrap.
     let uri = "https://osc8.example.com/target";
     let text = "CLICKHERE-this-is-a-very-long-hyperlink-display-text-that-will-definitely-wrap-across-two-rows-in-the-terminal-windowEND";
     t.type_line(&format!(
@@ -243,9 +242,12 @@ fn osc8_link_highlights_wrapped_rows() {
         .find_map(|(r, l)| l.find("CLICKHERE").map(|c| (r, c)))
         .expect("hyperlink output not found");
 
-    // OSC 8 links surface without ctrl. Hovering the first row must underline
-    // both the row and its wrapped continuation.
-    let data = t.hover_url_raw(row, col, false);
+    // Like plain URLs, OSC 8 links only surface with the modifier held.
+    assert_eq!(t.hover_url(row, col, false), None);
+
+    // Hovering the first row must underline both the row and its wrapped
+    // continuation.
+    let data = t.hover_url_raw(row, col, true);
     assert_eq!(data["uri"].as_str(), Some(uri));
     let span_rows = span_lines(&data);
     assert!(
@@ -255,7 +257,7 @@ fn osc8_link_highlights_wrapped_rows() {
 
     // Hovering the continuation row resolves the same link and also spans both
     // rows (the walk is symmetric).
-    let data2 = t.hover_url_raw(row + 1, 0, false);
+    let data2 = t.hover_url_raw(row + 1, 0, true);
     assert_eq!(data2["uri"].as_str(), Some(uri));
     assert_eq!(span_lines(&data2), span_rows);
 }
@@ -273,6 +275,121 @@ fn span_lines(data: &serde_json::Value) -> Vec<usize> {
     rows.sort_unstable();
     rows.dedup();
     rows
+}
+
+/// Print an OSC 8 link and a plain URL on separate output rows and return
+/// `((osc8_row, osc8_col), (plain_row, plain_col))`.
+fn print_two_links(t: &mut AtermTest) -> ((usize, usize), (usize, usize)) {
+    t.type_line(
+        "printf '\\033]8;;https://osc8.example.com/x\\033\\\\OSC8LINK\\033]8;;\\033\\\\\\nPLAIN https://plain.example.com/y\\n'",
+    );
+    t.wait_for_text("PLAIN https://plain");
+    let lines = t.snapshot_text();
+    let find = |needle: &str| {
+        lines
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(r, l)| l.find(needle).map(|c| (r, c)))
+            .unwrap_or_else(|| panic!("{needle} not in grid: {lines:#?}"))
+    };
+    let osc8 = find("OSC8LINK");
+    let (pr, pc) = find("https://plain");
+    (osc8, (pr, pc))
+}
+
+#[test]
+fn link_preview_follows_modifier_press_and_release() {
+    require_display!();
+    let mut t = AtermTest::spawn();
+    let ((or, oc), (pr, pc)) = print_two_links(&mut t);
+
+    // Resting on either link without the modifier shows nothing — not even
+    // the OSC 8 one, so releasing the key always hides the preview.
+    t.pointer_move(or, oc);
+    assert_eq!(t.hover_state(), None);
+    t.pointer_move(pr, pc);
+    assert_eq!(t.hover_state(), None);
+
+    // Pressing the modifier over a stationary pointer shows it immediately.
+    t.set_modifiers(true, false);
+    assert_eq!(
+        t.hover_state().as_deref(),
+        Some("https://plain.example.com/y")
+    );
+
+    // Moving with it held follows the pointer, OSC 8 included.
+    t.pointer_move(or, oc);
+    assert_eq!(
+        t.hover_state().as_deref(),
+        Some("https://osc8.example.com/x")
+    );
+
+    // Releasing hides it, OSC 8 included.
+    t.set_modifiers(false, false);
+    assert_eq!(t.hover_state(), None);
+}
+
+#[test]
+fn link_preview_survives_pointer_leaving_with_modifier_held() {
+    require_display!();
+    let mut t = AtermTest::spawn();
+    let (_, (pr, pc)) = print_two_links(&mut t);
+
+    t.set_modifiers(true, false);
+    t.pointer_move(pr, pc);
+    assert_eq!(
+        t.hover_state().as_deref(),
+        Some("https://plain.example.com/y")
+    );
+
+    // Leaving the window drops the preview, but the key is still down: when
+    // the pointer comes back the link must show again without a re-press
+    // (winit sends no new ModifiersChanged because nothing changed).
+    t.pointer_leave();
+    assert_eq!(t.hover_state(), None);
+    t.pointer_move(pr, pc);
+    assert_eq!(
+        t.hover_state().as_deref(),
+        Some("https://plain.example.com/y")
+    );
+}
+
+#[test]
+fn link_preview_tracks_pointer_under_any_motion_mouse_reporting() {
+    require_display!();
+    let mut t = AtermTest::spawn();
+    let ((or, oc), (pr, pc)) = print_two_links(&mut t);
+
+    // Turn on any-motion SGR mouse reporting the way a full-screen TUI does
+    // (Claude Code's fullscreen renderer, vim mouse=a). Every pointer move is
+    // then forwarded to the program, and must still drive the link hover.
+    t.type_line("printf '\\033[?1003h\\033[?1006h'; cat > /dev/null");
+    t.wait_for_text("cat > /dev/null");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    t.set_modifiers(true, false);
+    t.pointer_move(pr, pc);
+    assert_eq!(
+        t.hover_state().as_deref(),
+        Some("https://plain.example.com/y")
+    );
+    t.pointer_move(or, oc);
+    assert_eq!(
+        t.hover_state().as_deref(),
+        Some("https://osc8.example.com/x")
+    );
+    t.pointer_move(or + 1, 0);
+    // Row below the OSC 8 link holds the plain URL line's "PLAIN" text.
+    assert_eq!(t.hover_state(), None);
+}
+
+#[test]
+fn shell_env_advertises_aterm_and_hyperlinks() {
+    require_display!();
+    let mut t = AtermTest::spawn();
+    t.type_line("echo \"tp=$TERM_PROGRAM fh=$FORCE_HYPERLINK\"");
+    t.wait_for_text("tp=aterm fh=1");
 }
 
 #[test]

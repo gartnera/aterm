@@ -804,6 +804,17 @@ impl Gfx {
         Some((line, col, frac >= 0.5))
     }
 
+    /// Physical-pixel center of viewport cell (`line`, `col`): the inverse
+    /// of [`Self::cell_at`]. Debug-IPC only, to place a synthetic pointer.
+    pub fn cell_center_px(&self, line: usize, col: usize, tab_bar_height: f32) -> (f32, f32) {
+        let scale = self.window.scale_factor() as f32;
+        let cw = self.cell_width_logical * scale;
+        let ch = self.line_height * scale;
+        let x = PAD_X * scale + (col as f32 + 0.5) * cw;
+        let y = (tab_bar_height + PAD_Y) * scale + (line as f32 + 0.5) * ch;
+        (x, y)
+    }
+
     /// Cell dimensions in *logical* pixels (pre-scale-factor).
     /// Where every glyph of viewport row `row` landed in the last rendered
     /// frame, in cell units. `None` if the row hasn't been shaped yet (no
@@ -838,7 +849,7 @@ impl Gfx {
                 });
             }
         }
-        out.sort_by(|a, b| a.col.cmp(&b.col));
+        out.sort_by_key(|g| g.col);
         Some(out)
     }
 

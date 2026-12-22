@@ -56,10 +56,28 @@ pub enum Request {
     FontSize { delta: f32 },
     /// Restore the font size to the value loaded from config (or the default).
     FontSizeReset,
-    /// Resolve the URL (if any) at the given viewport cell. When `ctrl` is
-    /// true, the URL regex sweep is performed; otherwise only OSC 8 links are
-    /// reported (mirroring the modifier-gated UI behavior).
+    /// Resolve the URL (if any) at the given viewport cell — an OSC 8 link
+    /// or a plain-text URL. Mirrors the modifier-gated UI: with `ctrl` false
+    /// nothing is reported, since no link surfaces without the open-url
+    /// modifier. A pure lookup; it doesn't touch the hover state.
     HoverUrl { row: usize, col: usize, ctrl: bool },
+    /// Move the pointer to the center of viewport cell (`row`, `col`) through
+    /// the same handler a real `CursorMoved` runs, including mouse-motion
+    /// reporting to the PTY and the hover refresh.
+    PointerMove { row: usize, col: usize },
+    /// The pointer left the window (`CursorLeft`).
+    PointerLeave,
+    /// Report a modifier change as `ModifiersChanged` would. `link` is the
+    /// open-url modifier (Cmd on macOS, Ctrl elsewhere).
+    SetModifiers {
+        #[serde(default)]
+        link: bool,
+        #[serde(default)]
+        shift: bool,
+    },
+    /// The app's live hover state: `{uri, spans, pointer}` for the link the
+    /// preview bar is showing, or null when none is.
+    HoverState,
     /// Select the word at the given viewport cell (as a double-click would)
     /// and return the resulting selection text. Exercises the semantic
     /// selection path without synthesizing raw mouse events.
