@@ -87,6 +87,8 @@ pub struct App {
     url_regex: Option<RegexSearch>,
     /// URL currently under the cursor with the open-url modifier held. Cleared
     /// whenever the modifier is released or the cursor moves off the URL.
+    /// Plain-text URLs and OSC 8 hyperlinks both need the modifier: the
+    /// preview appears while the key is down and goes away on release.
     hover_url: Option<UrlMatch>,
     /// Last cursor icon we set on the window, so we don't ask winit to repeat.
     cursor_icon: CursorIcon,
@@ -315,10 +317,11 @@ impl App {
     }
 
     /// Recompute the URL under the cursor and update the cursor icon. Called
-    /// on every cursor move and on modifier changes. OSC 8 hyperlinks always
-    /// surface their URI on hover (the visible text masks the URL); plain
-    /// URLs only surface under the open-url modifier. The pointer-cursor
-    /// and click-to-open are still modifier-gated.
+    /// on every cursor move and on modifier changes. A link (OSC 8 or a
+    /// plain-text URL) only surfaces while the open-url modifier is held, so
+    /// the underline, preview bar, pointer cursor and click-to-open all
+    /// appear on press and disappear on release together. The preview still
+    /// shows an OSC 8 link's real target before the click that would open it.
     fn refresh_hover_url(&mut self, window: &Window) {
         let prev_uri = self.hover_url.as_ref().map(|u| u.uri.clone());
         let prev_spans = self.hover_url.as_ref().map(|u| u.spans.clone());
@@ -326,7 +329,7 @@ impl App {
         let (new_url, cell) = self.compute_hover_url();
         self.last_hover_cell = cell;
 
-        let icon = if new_url.is_some() && url_modifier_held(self.mods) {
+        let icon = if new_url.is_some() {
             CursorIcon::Pointer
         } else {
             CursorIcon::Default
@@ -360,6 +363,12 @@ impl App {
         }
     }
 
+    /// The pointer left the window. Drops the hover but leaves `mods`
+    /// alone: see the `CursorLeft` arm in `window_event`.
+    fn handle_cursor_left(&mut self, window: &Window) {
+        self.clear_hover_url(window);
+    }
+
     /// Compute the URL under the cursor, along with the (line, col) cell the
     /// cursor was over. The cell is returned so the caller can debounce: if it
     /// matches the last computed cell, the regex scan can be skipped.
@@ -380,14 +389,32 @@ impl App {
         let Some(session) = self.tabs.get(self.active_tab) else {
             return (None, Some((line, col)));
         };
-        let url = if url_modifier_held(self.mods) {
-            self.url_regex
-                .as_mut()
-                .and_then(|regex| session.url_at(regex, line, col))
-        } else {
-            session.osc8_at(line, col)
-        };
+        if !url_modifier_held(self.mods) {
+            return (None, Some((line, col)));
+        }
+        let url = self
+            .url_regex
+            .as_mut()
+            .and_then(|regex| session.url_at(regex, line, col));
         (url, Some((line, col)))
+    }
+
+    /// Re-resolve the hovered URL after something other than pointer motion
+    /// moved the grid under a stationary pointer: new output, a scroll, a tab
+    /// switch, a resize. Skipped unless a link is showing or could start
+    /// showing (modifier held), so ordinary output never pays for the scan.
+    fn rehover(&mut self, window: &Window) {
+        if self.hover_url.is_some() || url_modifier_held(self.mods) {
+            self.refresh_hover_url(window);
+        }
+    }
+
+    /// Track a modifier change from the OS. Pressing or releasing the
+    /// open-url modifier shows or hides the link under a stationary pointer
+    /// right away, without waiting for the mouse to move.
+    fn set_modifiers(&mut self, mods: ModifiersState, window: &Window) {
+        self.mods = mods;
+        self.refresh_hover_url(window);
     }
 
     fn paste(&mut self) {
@@ -502,6 +529,7 @@ impl ApplicationHandler<WakeEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.apply_window_size(size, &window);
+                self.rehover(&window);
                 window.request_redraw();
             }
             // The window landed on a display with a different scale factor,
@@ -523,10 +551,7 @@ impl ApplicationHandler<WakeEvent> for App {
             // surface reports Occluded), so repaint once it's visible again.
             WindowEvent::Occluded(false) => window.request_redraw(),
             WindowEvent::RedrawRequested => self.render_now(),
-            WindowEvent::ModifiersChanged(mods) => {
-                self.mods = mods.state();
-                self.refresh_hover_url(&window);
-            }
+            WindowEvent::ModifiersChanged(mods) => self.set_modifiers(mods.state(), &window),
             // The OS switched between light and dark appearance. Swap to the
             // matching palette live (no restart needed) when we're following
             // the system theme.
@@ -555,14 +580,21 @@ impl ApplicationHandler<WakeEvent> for App {
                 }
                 Ime::Enabled | Ime::Disabled | Ime::Preedit(..) => {}
             },
-            // Focus loss / cursor leaving the window strands the modifier
-            // state — we won't see the key release that happens in another
-            // app's context. Reset so the pointer-cursor and underline don't
-            // stay stuck across the click-to-open round trip.
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+            // Focus loss strands the modifier state — we won't see the key
+            // release that happens in another app's context. Reset so the
+            // pointer-cursor and underline don't stay stuck across the
+            // click-to-open round trip. (winit resets its own copy on focus
+            // loss too, so the next real change is reported.)
+            WindowEvent::Focused(false) => {
                 self.mods = ModifiersState::empty();
                 self.clear_hover_url(&window);
             }
+            // The pointer leaving doesn't change what's held, and winit keeps
+            // tracking modifiers while the window has focus: wiping `mods`
+            // here left aterm believing Cmd/Ctrl was up after the pointer
+            // came back with the key still held, so links wouldn't show
+            // until the key was pressed again. Only drop the hover.
+            WindowEvent::CursorLeft { .. } => self.handle_cursor_left(&window),
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -570,7 +602,6 @@ impl ApplicationHandler<WakeEvent> for App {
                         physical_key,
                         logical_key,
                         text,
-                        repeat: _,
                         ..
                     },
                 ..
@@ -688,9 +719,7 @@ impl ApplicationHandler<WakeEvent> for App {
                 // click target) pointing at content that has moved away.
                 // Re-resolve against the new grid; bounded to frames where a
                 // URL is actually showing so idle output never pays for it.
-                if self.hover_url.is_some() {
-                    self.refresh_hover_url(&w);
-                }
+                self.rehover(&w);
                 w.request_redraw();
             }
         }
@@ -825,12 +854,17 @@ impl App {
     }
 
     fn handle_cursor_moved(&mut self, x: f64, y: f64, window: &Window) {
-        // Mouse-reporting motion takes priority over local drag/hover when
-        // an application has subscribed to drag or all-motion events.
-        if self.maybe_report_mouse_motion(window) {
-            return;
-        }
+        // Mouse-reporting motion takes priority over a local selection drag
+        // when an application has subscribed to drag or all-motion events.
+        // The link hover below still runs: full-screen apps that track every
+        // motion (Claude Code, vim with mouse=a) would otherwise freeze the
+        // hovered link wherever the pointer was when they turned tracking on,
+        // so Cmd/Ctrl over a link showed nothing, or kept showing a stale one.
+        let reported = self.maybe_report_mouse_motion(window);
         if self.selecting {
+            if reported {
+                return;
+            }
             let Some(gfx) = self.gfx.as_ref() else { return };
             let Some(session) = self.tabs.get(self.active_tab) else {
                 return;
@@ -844,8 +878,8 @@ impl App {
             }
         } else {
             // Sub-cell mouse movement is common (every winit cursor event);
-            // skip the OSC 8 lookup / URL regex scan when the cursor is
-            // still in the same grid cell as last time.
+            // skip the URL lookup when the cursor is still in the same grid
+            // cell as last time.
             let cell = self.gfx.as_ref().and_then(|gfx| {
                 let (cols, lines) = gfx.grid_for_window(TAB_BAR_HEIGHT);
                 gfx.cell_at(x as f32, y as f32, TAB_BAR_HEIGHT, cols, lines)
@@ -871,6 +905,11 @@ impl App {
             return false;
         };
         let mode = session.mouse_mode();
+        // Only SGR encoding is implemented. Without it nothing would be
+        // sent, so don't swallow the motion: let local selection run.
+        if !mode.sgr {
+            return false;
+        }
         let wants_motion = match mode.reporting {
             MouseReporting::AnyMotion => true,
             MouseReporting::Drag => self.mouse_buttons_held != 0,
@@ -898,11 +937,9 @@ impl App {
         } else {
             input::MouseButton::Left
         };
-        if mode.sgr {
-            let bytes =
-                input::encode_mouse_sgr(button, input::MouseAction::Motion, col, row, self.mods);
-            session.send_input(bytes);
-        }
+        let bytes =
+            input::encode_mouse_sgr(button, input::MouseAction::Motion, col, row, self.mods);
+        session.send_input(bytes);
         true
     }
 
@@ -917,6 +954,7 @@ impl App {
             if let Some(idx) = gfx.tab_at_x(self.cursor_pos.0 as f32) {
                 self.select_tab(idx);
                 self.sync_window_title(window);
+                self.rehover(window);
                 window.request_redraw();
                 return;
             }
@@ -1003,7 +1041,12 @@ impl App {
             return false;
         };
         let mode = session.mouse_mode();
-        if matches!(mode.reporting, MouseReporting::None) {
+        // Legacy X10 encoding isn't implemented — refuse to fall back to it
+        // so we don't garble coordinates past col 223. The app will retry
+        // with SGR if it cares (most modern apps request 1006 alongside
+        // 1000/1002/1003). Bail before touching `mouse_buttons_held`, or a
+        // press we never sent would make later motion look like a drag.
+        if matches!(mode.reporting, MouseReporting::None) || !mode.sgr {
             return false;
         }
         let Some((row, col)) = self.cell_under_cursor() else {
@@ -1016,43 +1059,22 @@ impl App {
             // Wheel never goes through this path.
             _ => return false,
         };
-        let (action, bytes) = match state {
+        let action = match state {
             ElementState::Pressed => {
                 self.mouse_buttons_held |= bit;
                 self.last_mouse_cell = Some((row, col));
-                (
-                    input::MouseAction::Press,
-                    input::encode_mouse_sgr(button, input::MouseAction::Press, col, row, self.mods),
-                )
+                input::MouseAction::Press
             }
             ElementState::Released => {
                 self.mouse_buttons_held &= !bit;
                 if self.mouse_buttons_held == 0 {
                     self.last_mouse_cell = None;
                 }
-                (
-                    input::MouseAction::Release,
-                    input::encode_mouse_sgr(
-                        button,
-                        input::MouseAction::Release,
-                        col,
-                        row,
-                        self.mods,
-                    ),
-                )
+                input::MouseAction::Release
             }
         };
-        let _ = action;
-        if mode.sgr {
-            session.send_input(bytes);
-            true
-        } else {
-            // Legacy X10 encoding isn't implemented — refuse to fall back
-            // to it so we don't garble coordinates past col 223. The app
-            // will retry with SGR if it cares (most modern apps request
-            // 1006 alongside 1000/1002/1003).
-            false
-        }
+        session.send_input(input::encode_mouse_sgr(button, action, col, row, self.mods));
+        true
     }
 
     fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, window: &Window) {
@@ -1119,6 +1141,7 @@ impl App {
 
         // 3) Default: scroll the local viewport.
         session.scroll(Scroll::Delta(whole));
+        self.rehover(window);
         window.request_redraw();
     }
 
@@ -1155,6 +1178,9 @@ impl App {
         }
         if let Some(w) = self.window.clone() {
             self.sync_window_title(&w);
+            // Tab switches, scrolls and zooms all move the grid under the
+            // pointer; the hovered link has to follow.
+            self.rehover(&w);
             w.request_redraw();
         }
     }
@@ -1338,18 +1364,49 @@ impl App {
                         .as_mut()
                         .and_then(|re| session.url_at(re, row, col))
                 } else {
-                    session.osc8_at(row, col)
+                    None
                 };
-                match url {
-                    Some(u) => Response::ok_data(serde_json::json!({
-                        "uri": u.uri,
-                        "spans": u.spans.iter().map(|s| serde_json::json!({
-                            "line": s.line, "start_col": s.start_col, "end_col": s.end_col,
-                        })).collect::<Vec<_>>(),
-                    })),
-                    None => Response::ok_data(serde_json::Value::Null),
-                }
+                Response::ok_data(url_match_json(url.as_ref(), None))
             }
+            Request::PointerMove { row, col } => {
+                let (Some(gfx), Some(w)) = (self.gfx.as_ref(), self.window.clone()) else {
+                    return Response::err("no window");
+                };
+                let (x, y) = gfx.cell_center_px(row, col, TAB_BAR_HEIGHT);
+                let (x, y) = (x as f64, y as f64);
+                self.cursor_pos = (x, y);
+                self.handle_cursor_moved(x, y, &w);
+                Response::ok_empty()
+            }
+            Request::PointerLeave => {
+                let Some(w) = self.window.clone() else {
+                    return Response::err("no window");
+                };
+                self.handle_cursor_left(&w);
+                Response::ok_empty()
+            }
+            Request::SetModifiers { link, shift } => {
+                let Some(w) = self.window.clone() else {
+                    return Response::err("no window");
+                };
+                let mut mods = ModifiersState::empty();
+                if link {
+                    mods |= if cfg!(target_os = "macos") {
+                        ModifiersState::SUPER
+                    } else {
+                        ModifiersState::CONTROL
+                    };
+                }
+                if shift {
+                    mods |= ModifiersState::SHIFT;
+                }
+                self.set_modifiers(mods, &w);
+                Response::ok_empty()
+            }
+            Request::HoverState => Response::ok_data(url_match_json(
+                self.hover_url.as_ref(),
+                Some(self.cursor_icon == CursorIcon::Pointer),
+            )),
             Request::SelectWord { row, col } => {
                 let Some(session) = self.tabs.get(self.active_tab) else {
                     return Response::err("no active tab");
@@ -1430,4 +1487,23 @@ impl App {
 #[cfg(unix)]
 fn hex_color([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Debug-IPC encoding of a resolved link: `{uri, spans}` (plus `pointer`, the
+/// cursor-icon state, when given), or null.
+#[cfg(unix)]
+fn url_match_json(url: Option<&UrlMatch>, pointer: Option<bool>) -> serde_json::Value {
+    let Some(u) = url else {
+        return serde_json::Value::Null;
+    };
+    let mut v = serde_json::json!({
+        "uri": u.uri,
+        "spans": u.spans.iter().map(|s| serde_json::json!({
+            "line": s.line, "start_col": s.start_col, "end_col": s.end_col,
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(p) = pointer {
+        v["pointer"] = serde_json::json!(p);
+    }
+    v
 }

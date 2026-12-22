@@ -41,6 +41,23 @@ working directory of the currently active shell. The lookup uses
 configuration is required. On other platforms the new tab spawns
 wherever aterm itself was launched from.
 
+### Links
+
+Hold Cmd (macOS) or Ctrl (elsewhere) over a URL to underline it and show
+its full target in a bar along the bottom of the window. Click with the key
+still held to open it. This covers plain-text URLs and OSC 8 hyperlinks,
+whose visible text can differ from where they go. The preview appears when
+you press the key and goes away when you let go, even inside programs that
+capture the mouse (Claude Code's fullscreen mode, vim with `mouse=a`, tmux).
+
+Programs can't ask a terminal whether it supports OSC 8, so most guess from
+`TERM_PROGRAM`. aterm sets `TERM_PROGRAM=aterm` and `TERM_PROGRAM_VERSION`
+in each tab, and `FORCE_HYPERLINK=1`, the override read by the
+`supports-hyperlinks` package that Claude Code and many other Node CLIs use.
+Without it they print bare URLs instead of links. If aterm itself is started
+with `FORCE_HYPERLINK` already set (for example `FORCE_HYPERLINK=0` to turn
+links off), that value is kept.
+
 ### Clipboard (OSC 52)
 
 Programs can copy to the system clipboard with the OSC 52 escape sequence —

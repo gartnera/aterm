@@ -39,7 +39,10 @@ The `AtermTest` helper in `tests/common/mod.rs` exposes:
 | `type_bytes(&[u8])` / `type_str(&str)` / `type_line(&str)` | inject into the active PTY (`type_line` appends `\r`) |
 | `create_tab()` / `close_tab()` / `select_tab(i)` | tab manipulation |
 | `font_size(delta)` / `font_size_reset()` | adjust + reset, returns the new size |
-| `hover_url(row, col, ctrl)` | probe URL detection, returns `Option<String>` |
+| `hover_url(row, col, ctrl)` | probe URL detection (pure lookup), returns `Option<String>`; `None` without `ctrl` |
+| `pointer_move(row, col)` / `pointer_leave()` | drive the real `CursorMoved` / `CursorLeft` handlers (mouse reporting + hover) |
+| `set_modifiers(link, shift)` | drive the real `ModifiersChanged` handler; `link` = Cmd on macOS, Ctrl elsewhere |
+| `hover_state()` | URI the link preview is actually showing right now, or `None` |
 | `row_layout(row)` | `Vec<GlyphPos>` with `{col, x, w, overlay}` in cell units — assert `x == col` to prove a row didn't drift |
 | `cursor()` | `CursorInfo { shape, line, col, visible }` for the active tab |
 | `wait_for_cursor_shape(shape)` | poll until the cursor shape matches, panic with what it was |
